@@ -6,7 +6,7 @@ Anything unmatched lands in the Unmatched inbox. Read-only mailboxes are never c
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import structlog
@@ -105,6 +105,29 @@ def open_waivers_for_vendor(db: Session, vendor_id: int) -> list[Waiver]:
                Waiver.status.in_((WaiverStatus.SENT.value, WaiverStatus.REJECTED.value)))))
 
 
+def unsent_waivers_for_vendor(db: Session, vendor_id: int) -> list[Waiver]:
+    """The sub's waivers we haven't sent yet (in Ready to send, or held for the monthly send)."""
+    return list(db.scalars(
+        select(Waiver).join(Subcontract).join(Project)
+        .where(Subcontract.vendor_id == vendor_id, Project.is_tracked.is_(True), Waiver.supplier_id.is_(None),
+               Waiver.status.in_((WaiverStatus.DRAFT.value, WaiverStatus.NEEDS_REVIEW.value)))))
+
+
+def newest_unsent(db: Session, vendor_id: int, text: str = "") -> Waiver | None:
+    """Which unsent waiver a sub's signed copy, sent before we asked, most likely is: the final
+    when they say final and there's one, else the newest partial (latest paid invoice)."""
+    from app.ctc.engine import order_key
+    ws = unsent_waivers_for_vendor(db, vendor_id)
+    if not ws:
+        return None
+    finals = [w for w in ws if WaiverType(w.type).is_final]
+    if finals and re.search(r"\bfinal\b", text, re.I):
+        ws = finals
+    elif [w for w in ws if not WaiverType(w.type).is_final]:
+        ws = [w for w in ws if not WaiverType(w.type).is_final]
+    return max(ws, key=lambda w: (w.payable.paid_date or date.min, order_key(w.payable), w.id))
+
+
 # ---------------------------------------------------------------- polling
 
 CATCH_UP_DAYS = 14
@@ -141,6 +164,12 @@ def poll_all(db: Session) -> dict:
         db.commit()
     except Exception:
         log.exception("mail.recheck_failed")
+        db.rollback()
+    try:
+        stats["linked_early_copies"] = link_unsent_copies(db)
+        db.commit()
+    except Exception:
+        log.exception("mail.link_unsent_failed")
         db.rollback()
     try:
         stats["filed"] = file_waiting_replies(db)
@@ -249,6 +278,35 @@ def _marked_not_signed_after(db: Session, w: Waiver, e: EmailMessage) -> bool:
     q = select(WaiverEvent.at).where(WaiverEvent.waiver_id == w.id, WaiverEvent.action == "not_signed")
     got = _aware(e.received_at) if e.received_at else None
     return any(got is None or _aware(at) >= got for at in db.scalars(q))
+
+
+def link_unsent_copies(db: Session, days: int = 45) -> int:
+    """Signed copies a sub sent before we asked, left unlinked (they came in before unsent
+    waivers were matched): file them on the waiver we were about to send."""
+    from datetime import timedelta
+
+    from app.mail import replies
+    n = 0
+    since = now() - timedelta(days=days)
+    for e in db.scalars(select(EmailMessage).where(
+            EmailMessage.direction == "in", EmailMessage.waiver_id.is_(None), EmailMessage.vendor_id.is_not(None),
+            EmailMessage.kind == "inbound", EmailMessage.is_auto_reply.is_(False),
+            EmailMessage.received_at >= since).order_by(EmailMessage.id)).all():
+        if not replies.candidates(db, None, e)[0]:
+            continue
+        words = (e.subject or "") + " " + replies.own_words(e) + " " + " ".join(a.filename or "" for a in e.attachments)
+        if not WAIVER_WORDS.search(words) or open_waivers_for_vendor(db, e.vendor_id):
+            continue
+        w = newest_unsent(db, e.vendor_id, words)
+        if w is None:
+            continue
+        with db.begin_nested():
+            e.waiver_id, e.match_method = w.id, "sender-unsent"
+            e.project_number = w.subcontract.project.number
+            replies.handle(db, w, e, e.vendor_id, bool(e.found_in))
+            outbound.log_email(db, e, "system:mail", "linked", waiver_id=w.id, reason="signed before we asked")
+        n += 1
+    return n
 
 
 def _aware(d: datetime) -> datetime:
@@ -521,6 +579,13 @@ def _match(db: Session, mb: Mailbox, msg: Incoming, known: EmailMessage | None, 
         return found, how
     if len(open_ws) == 1:
         return open_ws[0], "sender"
+    if not open_ws and has_files and sub_vendor:
+        # Sent before we asked (subs often send their waiver with the payment): the waiver we
+        # were about to send them.
+        text = (msg.subject or "") + " " + (msg.body_text or "")[:2000] + " " + " ".join(a.filename for a in msg.attachments)
+        w = newest_unsent(db, sub_vendor, text)
+        if w is not None:
+            return w, "sender-unsent"
     return None, None
 
 

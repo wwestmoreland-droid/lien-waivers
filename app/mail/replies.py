@@ -183,7 +183,11 @@ def handle(db: Session, w: Waiver, e: EmailMessage, sender_vendor_id: int | None
     if held:
         unsigned.note_reply(db, w, e, held)
         return
+    unsent = w.status in (WaiverStatus.DRAFT, WaiverStatus.NEEDS_REVIEW)
     if receive_waiver_copy(db, w, e, actor="system:mail", attachment=None, files=files):
+        if unsent:
+            from app.waivers import service as waivers
+            waivers.settle_early_copy(db, w, "system:mail")
         if unsigned.NOT_SIGNED.search(words):
             # Filed, but what they wrote suggests it may not be signed: say so next to it.
             w.verification = dict(w.verification or {}) | {

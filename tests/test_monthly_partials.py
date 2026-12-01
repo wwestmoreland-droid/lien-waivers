@@ -228,3 +228,20 @@ def test_corrected_partial_when_the_total_grew_after_it_went_out(mail, monkeypat
         outbound.send(db, request_email(db, db.get(Waiver, second.id)), "ap")
         db.commit()
         waivers.latest_partial(db, delta_sc(db), "ap")
+
+
+def test_early_signed_copy_settles_the_held_partials(mail, monkeypatch):
+    from app.mail.provider import InAttachment
+    from tests.test_email_e2e import PDF
+    from tests.test_reply_scenarios import go
+    db = mail.db
+    on_nov_20(mail, monkeypatch)
+    small_invoices(mail, (400.0, "2026-11-03"), (250.0, "2026-11-10"))
+    held = delta_partials(db)
+    assert len(held) == 2 and all(waivers.is_held(db, w) for w in held)
+    go(mail, from_addr="ap@deltafire.com", subject="Unconditional release thru Nov 10", body="Attached.",
+       attachments=[InAttachment("release.pdf", "application/pdf", PDF)])
+    db.expire_all()
+    ws = delta_partials(db)
+    assert [w.status for w in ws] == [WaiverStatus.VOID, WaiverStatus.RECEIVED]  # newest filed, older covered
+    assert waivers.held_partials(db) == []
