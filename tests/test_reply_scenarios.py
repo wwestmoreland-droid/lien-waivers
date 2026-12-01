@@ -327,8 +327,8 @@ def test_reminder_for_a_waiver_sent_outside_the_app(mail):
     ww.sent_at = datetime(2026, 10, 1, tzinfo=timezone.utc)
     db.commit()
     assert reminders.run(db, date(2026, 10, 8))["reminder_1"] == 1
-    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "reminder_1"))
-    assert r.subject.startswith("Reminder: ") and r.to_addrs and r.attachments
+    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "follow_up"))
+    assert r.subject.endswith("– Lien Waivers") and r.to_addrs and r.attachments  # starts the sub's thread
 
 
 def test_reminder_includes_the_new_billing_contact(mail):
@@ -341,7 +341,7 @@ def test_reminder_includes_the_new_billing_contact(mail):
     ww.sent_at = datetime(2026, 10, 1, tzinfo=timezone.utc)
     db.commit()
     reminders.run(db, date(2026, 10, 8))
-    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "reminder_1"))
+    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "follow_up"))
     assert "newap@deltafire.com" in r.to_addrs
 
 

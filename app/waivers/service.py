@@ -565,6 +565,7 @@ def reject(db: Session, w: Waiver, actor: str, reason: str) -> None:
     if w.status != WaiverStatus.RECEIVED:
         raise ValueError("Only a received waiver can be rejected.")
     restore_requested_values(w)  # the correction asks for what we asked for
+    w.reminder_count = 0  # follow-ups start over from the send-back
     log_event(db, w, actor, "rejected", WaiverStatus.REJECTED.value, note=reason)
     audit(db, actor, "waiver.rejected", "waiver", w.id, reason=reason)
 
