@@ -63,6 +63,8 @@ class ToSend:
     fix_url: str = ""
     question: str = ""  # for a suggested answer: what the sub wrote
     team: list = field(default_factory=list)  # our PM / PC on the job, not copied yet
+    last_back: str = ""   # the sub's last signed waiver on this job, for comparing before sending
+    lower: bool = False   # this partial is for less than their last signed partial
 
     @property
     def sendable(self) -> bool:
@@ -99,6 +101,8 @@ def ready_to_send(db: Session) -> list[ToSend]:
             if w.through_date_is_fallback and not WaiverType(w.type).is_final and e.kind == "waiver_request":
                 notes.append("Through date is a fallback, check it")
         item.note = " · ".join(notes)
+        if w is not None and w.supplier_id is None:
+            item.last_back, item.lower = last_signed_words(db, w)
         if w is not None:
             from app.mail.outbound import team_addresses
             have = {a.lower() for a in (e.to_addrs or []) + (e.cc_addrs or [])}
@@ -123,6 +127,27 @@ def ready_to_send(db: Session) -> list[ToSend]:
             item.fix_url = "/settings/mailboxes"
         out.append(item)
     return out
+
+
+def last_signed_words(db: Session, w: Waiver) -> tuple[str, bool]:
+    """('Last waiver back: …', whether this one is a partial for less than that one)."""
+    last = db.scalars(select(Waiver).where(
+        Waiver.subcontract_id == w.subcontract_id, Waiver.supplier_id.is_(None), Waiver.id != w.id,
+        Waiver.status.in_((WaiverStatus.RECEIVED.value, WaiverStatus.ACCEPTED.value)),
+        Waiver.signed_pdf_path.is_not(None)).order_by(Waiver.received_at.desc().nulls_last(), Waiver.id.desc())).first()
+    if last is None:
+        return "No signed waiver back from them on this job yet.", False
+    t = WaiverType(last.type)
+    parts = [t.label]
+    if last.amount is not None:
+        parts.append(f"${last.amount:,.2f}")
+    if last.through_date and not t.is_final:
+        parts.append(f"through {_short(last.through_date)}")
+    when = f"received {_short(_local(last.received_at))}" if last.received_at else "received"
+    state = "accepted" if last.status == WaiverStatus.ACCEPTED else "not reviewed yet"
+    lower = (not WaiverType(w.type).is_final and not t.is_final and last.amount is not None
+             and w.amount is not None and w.amount < last.amount)
+    return f"Last waiver back: {', '.join(parts)} ({when}, {state})", lower
 
 
 # ---------------------------------------------------------------- 2. signed copies back

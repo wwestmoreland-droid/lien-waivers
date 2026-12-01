@@ -41,6 +41,7 @@
       {% else %}<div><strong>{{ (e.to_addrs or ['(no recipient)'])|join(', ') }}</strong> <span class="pill">{{ KIND_LABELS.get(e.kind, 'Email') }}</span></div>
         <div class="small muted">{{ e.subject or '' }}</div>{% endif %}
       {% if t.note %}<div class="small">{{ t.note }}</div>{% endif %}
+      {% if t.last_back %}<div class="small muted">{{ t.last_back }}{% if t.lower %} <span class="problem">This one is for less.</span>{% endif %}</div>{% endif %}
       {% if e.kind == 'answer' %}
         {% if t.question %}<div class="small muted answer-q">They wrote: "{{ t.question }}"</div>{% endif %}
         <div class="answer-body">{{ e.body_text }}</div>

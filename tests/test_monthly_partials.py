@@ -18,6 +18,14 @@ from tests.test_email_e2e import mail, request_email  # noqa: F401
 pytestmark = pytest.mark.monthly_partials
 
 
+def on_nov_20(mail, monkeypatch):
+    """Pretend it's Nov 20 with November's send already done (the fixture's own sync ran on the
+    real date, which may itself be a send day)."""
+    monkeypatch.setattr("app.services.today.local_today", lambda: date(2026, 11, 20))
+    set_setting(mail.db, "partials_released_month", "2026-11", "test")
+    mail.db.commit()
+
+
 def small_invoices(mail, *amounts_and_days):
     """New paid Delta invoices in Smartsheet (row ids from 2001), then a sync."""
     start = len([r for r in mail.source.sheets["ar_ap"] if r.row_id >= 2001])
@@ -42,7 +50,7 @@ def outbox(db):
 
 def test_paid_invoices_wait_then_one_waiver_per_sub_goes_out(mail, monkeypatch):
     db = mail.db
-    monkeypatch.setattr("app.services.today.local_today", lambda: date(2026, 11, 20))
+    on_nov_20(mail, monkeypatch)
     small_invoices(mail, (400.0, "2026-11-03"), (250.0, "2026-11-10"), (125.5, "2026-11-18"))
     ws = delta_partials(db)
     assert len(ws) == 3 and all(w.status == WaiverStatus.DRAFT for w in ws)
@@ -73,7 +81,7 @@ def test_paid_invoices_wait_then_one_waiver_per_sub_goes_out(mail, monkeypatch):
 
 def test_send_now_from_today(mail, monkeypatch):
     db = mail.db
-    monkeypatch.setattr("app.services.today.local_today", lambda: date(2026, 11, 20))
+    on_nov_20(mail, monkeypatch)
     small_invoices(mail, (400.0, "2026-11-03"), (250.0, "2026-11-10"))
     month_before = get_setting(db, "partials_released_month")
     with TestClient(create_app()) as c:
@@ -90,7 +98,7 @@ def test_send_now_from_today(mail, monkeypatch):
 
 def test_switching_to_every_invoice_releases_whats_held(mail, monkeypatch):
     db = mail.db
-    monkeypatch.setattr("app.services.today.local_today", lambda: date(2026, 11, 20))
+    on_nov_20(mail, monkeypatch)
     small_invoices(mail, (400.0, "2026-11-03"))
     with TestClient(create_app()) as c:
         assert "Once a month, on day" in c.get("/settings/email").text
@@ -106,7 +114,7 @@ def test_by_hand_and_finals_are_never_held(mail, monkeypatch):
     from app.db.models import Subcontract
     from app.waivers.types import WaiverType
     db = mail.db
-    monkeypatch.setattr("app.services.today.local_today", lambda: date(2026, 11, 20))
+    on_nov_20(mail, monkeypatch)
     sc = next(s for s in db.scalars(select(Subcontract)) if s.vendor.name.startswith("Delta"))
     w = waivers.create_manual_waiver(db, sc, WaiverType.UNCONDITIONAL_PARTIAL, Decimal("500"), date(2026, 11, 1),
                                      "ap", invoice_no="X1", paid_date=date(2026, 11, 2))
@@ -135,7 +143,7 @@ def delta_sc(db):
 
 def test_send_latest_partial_collapses_whats_held_for_that_sub(mail, monkeypatch):
     db = mail.db
-    monkeypatch.setattr("app.services.today.local_today", lambda: date(2026, 11, 20))
+    on_nov_20(mail, monkeypatch)
     small_invoices(mail, (400.0, "2026-11-03"), (250.0, "2026-11-10"))
     w = waivers.latest_partial(db, delta_sc(db), "ap")
     db.commit()
@@ -179,7 +187,7 @@ def test_back_dated_invoices_still_get_the_total_paid_so_far(mail, monkeypatch):
     are entered after the fact (paid last December): their held partials are for old dates.
     Send latest partial must cover everything paid, not just up to those old dates."""
     db = mail.db
-    monkeypatch.setattr("app.services.today.local_today", lambda: date(2026, 11, 20))
+    on_nov_20(mail, monkeypatch)
     small_invoices(mail, (279.96, "2025-12-05"), (12500.0, "2025-12-05"), (39.31, "2025-12-08"))
     assert len(waivers.held_partials(db)) == 3
     w = waivers.latest_partial(db, delta_sc(db), "ap")
@@ -193,7 +201,7 @@ def test_back_dated_invoices_still_get_the_total_paid_so_far(mail, monkeypatch):
 
 def test_monthly_send_uses_the_last_paid_invoice_too(mail, monkeypatch):
     db = mail.db
-    monkeypatch.setattr("app.services.today.local_today", lambda: date(2026, 11, 20))
+    on_nov_20(mail, monkeypatch)
     small_invoices(mail, (279.96, "2025-12-05"), (39.31, "2025-12-08"))
     waivers.release_monthly_partials(db, "ap", now_=True)
     db.commit()
@@ -205,7 +213,7 @@ def test_monthly_send_uses_the_last_paid_invoice_too(mail, monkeypatch):
 def test_corrected_partial_when_the_total_grew_after_it_went_out(mail, monkeypatch):
     from app.mail import outbound
     db = mail.db
-    monkeypatch.setattr("app.services.today.local_today", lambda: date(2026, 11, 20))
+    on_nov_20(mail, monkeypatch)
     first = waivers.latest_partial(db, delta_sc(db), "ap")
     outbound.send(db, request_email(db, first), "ap")
     db.commit()
