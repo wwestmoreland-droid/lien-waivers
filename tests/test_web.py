@@ -164,7 +164,7 @@ def test_email_pages(client, db, source):
         sync_runner.sync_now("test")
         draft = db.scalar(select(EmailMessage).where(EmailMessage.kind == "waiver_request"))
         r = client.get(f"/email/{draft.id}/edit")
-        assert r.status_code == 200 and "LW-" in r.text
+        assert r.status_code == 200 and "Lien Waivers" in r.text
         r = client.post(f"/email/{draft.id}/edit", data={"to": "ap@deltafire.com", "cc": "", "subject": draft.subject,
                                                          "body": draft.body_text, "action": "send"},
                         follow_redirects=False)

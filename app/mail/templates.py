@@ -29,6 +29,7 @@ TEMPLATES = {
     "unconditional_final": ("03_unconditional_final.txt", "Unconditional final waiver (after final payment)"),
     "reminder_1": ("04_reminder_1.txt", "First reminder (day 7 by default)"),
     "reminder_2": ("05_reminder_2.txt", "Second reminder (day 10 by default)"),
+    "follow_up": ("12_follow_up.txt", "Follow-up (one per sub and job: every waiver still owed, plus supplier waivers)"),
     "escalation": ("06_escalation.txt", "Last follow-up to the sub, copying their other contacts (day 13 by default)"),
     "correction": ("07_correction.txt", "Needs correction"),
     "received": ("08_received.txt", "Received (optional)"),

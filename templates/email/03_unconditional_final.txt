@@ -1,4 +1,4 @@
-Subject: Final lien waiver – {project_name} [LW-{id}]
+Subject: {project_name} – {vendor} – Lien Waivers
 
 Hi {first_name},
 

@@ -55,7 +55,7 @@ def test_waiver_request_drafted_and_sent(mail):
     e = request_email(db, w)
     assert e.status == "draft" and e.mailbox_id == mail.sender.id
     assert e.to_addrs == ["ap@deltafire.com"] and e.cc_addrs == ["pm@deltafire.com", "est@deltafire.com"]
-    assert e.subject.endswith(f"[LW-{w.id}]") and e.body_text.startswith("Hi Dana,")
+    assert e.subject == "Studio Co - Palatine, IL – Delta Fire Systems, Inc – Lien Waivers" and e.body_text.startswith("Hi Dana,")
     assert len(e.attachments) == 1 and e.attachments[0].filename.endswith(".pdf")
     assert mail.box.sent == []  # review before send
 
@@ -182,32 +182,43 @@ def test_readonly_source_found_in_ap(mail):
 
 
 def test_reminders_and_escalation(mail):
+    """One follow-up per sub and job, on the sub's thread: day 7, day 10, then day 13 copying
+    their other contacts. Weekends wait for Monday."""
     db = mail.db
     w, e = send_request(mail)
     w.sent_at = datetime(2026, 10, 1, 15, tzinfo=timezone.utc)  # Thursday
     db.commit()
-    # Day 7 = Thursday Oct 8: first reminder, not before.
-    assert reminders.run(db, date(2026, 10, 7)) == {"reminder_1": 0, "reminder_2": 0, "escalation": 0,
-                                                    "supplier_list_reminder": 0}
-    reminders.run(db, date(2026, 10, 8))
-    r1 = db.scalar(select(EmailMessage).where(EmailMessage.kind == "reminder_1"))
-    assert r1.provider_thread_id == e.provider_thread_id and r1.attachments and "attached again" in r1.body_text
+
+    def follow_ups():
+        return db.scalars(select(EmailMessage).where(EmailMessage.kind == "follow_up").order_by(EmailMessage.id)).all()
+
+    assert reminders.run(db, date(2026, 10, 7))["follow_up"] == 0  # day 6
+    reminders.run(db, date(2026, 10, 8))  # day 7
+    [r1] = follow_ups()
+    assert r1.provider_thread_id == e.provider_thread_id and r1.subject == "Re: " + e.subject
+    assert r1.attachments and "attached again" in r1.body_text and "Your signed unconditional partial" in r1.body_text
     reminders.run(db, date(2026, 10, 9))
-    assert len(db.scalars(select(EmailMessage).where(EmailMessage.kind == "reminder_1")).all()) == 1
+    assert len(follow_ups()) == 1  # one waiting already
     outbound.send(db, r1, "ap")
-    # Day 10 = Sunday Oct 11: nothing on the weekend; Monday picks it up.
-    assert reminders.run(db, date(2026, 10, 11))["reminder_2"] == 0
-    reminders.run(db, date(2026, 10, 12))
-    r2 = db.scalar(select(EmailMessage).where(EmailMessage.kind == "reminder_2"))
-    assert "We still don't have the signed lien waiver" in r2.body_text and "on hold" not in r2.body_text
-    assert reminders.run(db, date(2026, 10, 13))["escalation"] == 0
-    reminders.run(db, date(2026, 10, 14))  # day 13
-    esc = db.scalar(select(EmailMessage).where(EmailMessage.kind == "escalation"))
-    # To the sub, on the waiver's thread, with the waiver again and their other contacts copied.
+    db.commit()
+    assert db.get(Waiver, w.id).reminder_count == 1
+    assert reminders.run(db, date(2026, 10, 11))["follow_up"] == 0  # Sunday
+    reminders.run(db, date(2026, 10, 12))  # day 11: the second
+    r2 = follow_ups()[-1]
+    assert r2.id != r1.id and r2.provider_thread_id == e.provider_thread_id
+    outbound.send(db, r2, "ap")
+    db.commit()
+    assert reminders.run(db, date(2026, 10, 13))["follow_up"] == 0
+    reminders.run(db, date(2026, 10, 14))  # day 13: the last one copies their other contacts
+    esc = follow_ups()[-1]
     assert esc.provider_thread_id == e.provider_thread_id and esc.attachments
     assert "ap@deltafire.com" in esc.to_addrs and {"pm@deltafire.com", "est@deltafire.com"} <= set(esc.cc_addrs)
     assert not [a for a in esc.to_addrs + esc.cc_addrs if a.endswith("@buildoutpros.com")]  # not our PM
     assert esc.body_text.startswith("Hi Dana,") and "copied others at Delta Fire" in esc.body_text
+    outbound.send(db, esc, "ap")
+    db.commit()
+    assert db.get(Waiver, w.id).escalated_at is not None
+    assert reminders.run(db, date(2026, 10, 15))["follow_up"] == 0
 
 
 def test_reminder_days_are_a_setting(mail):
@@ -297,8 +308,7 @@ def test_no_reminders_on_weekends(mail):
     w, e = send_request(mail)
     w.sent_at = datetime(2026, 9, 26, 15, tzinfo=timezone.utc)  # Saturday; day 7 is Saturday Oct 3
     db.commit()
-    assert reminders.run(db, date(2026, 10, 3)) == {"reminder_1": 0, "reminder_2": 0, "escalation": 0,
-                                                    "supplier_list_reminder": 0}
+    assert reminders.run(db, date(2026, 10, 3))["follow_up"] == 0
     assert reminders.run(db, date(2026, 10, 4))["reminder_1"] == 0  # Sunday
     assert reminders.run(db, date(2026, 10, 5))["reminder_1"] == 1  # Monday picks it up
 
@@ -324,7 +334,7 @@ def test_unsent_partial_follows_an_earlier_payment_recorded_later(mail):
     db = mail.db
     w = pay(mail, 1003, "2026-10-20")
     e = request_email(db, w)
-    assert "$30,275.10" in e.subject
+    assert "$30,275.10" in e.body_text
     # COR #1 turns out to have been paid on Oct 18, before Pay App 2: the unsent waiver catches up.
     mail.source.row("ar_ap", 1002).values.update(approval="Approved", paid_date="2026-10-18")
     run_sync(db, mail.source, trigger="test")
@@ -332,7 +342,7 @@ def test_unsent_partial_follows_an_earlier_payment_recorded_later(mail):
     w = db.get(Waiver, w.id)
     assert str(w.amount) == "31938.10"
     e = request_email(db, w)
-    assert "$31,938.10" in e.subject and "$31,938.10 we've paid you" in e.body_text
+    assert "$31,938.10 we've paid you" in e.body_text
     assert "($627.30)" in e.body_text  # this payment
 
 

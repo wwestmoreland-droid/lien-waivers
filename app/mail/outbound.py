@@ -29,6 +29,7 @@ KIND_LABELS = {
     "reminder_1": "Reminder",
     "reminder_2": "Second reminder",
     "escalation": "Last follow-up (sub's other contacts copied)",
+    "follow_up": "Follow-up",
     "correction": "Needs correction",
     "received": "Received",
     "supplier_list": "Supplier list request",
@@ -39,7 +40,7 @@ KIND_LABELS = {
     "inbound": "Received email",
 }
 
-AUTO_SEND_KINDS = ("waiver_request", "reminder_1", "reminder_2", "escalation", "correction", "received",
+AUTO_SEND_KINDS = ("waiver_request", "follow_up", "reminder_1", "reminder_2", "escalation", "correction", "received",
                    "supplier_list", "supplier_list_reminder")
 
 REQUEST_TEMPLATE = {
@@ -175,6 +176,21 @@ def queue_supplier_list(db: Session, sc, actor: str = "system:suppliers") -> Ema
     return e
 
 
+def attach_waiver_pdfs(db: Session, e: EmailMessage, ws: list[Waiver]) -> None:
+    """Attach several waivers' PDFs to one email (a follow-up covering more than one)."""
+    for a in list(e.attachments):
+        db.delete(a)
+    db.flush()
+    for w in ws:
+        local = filestore.ensure(db, w.generated_pdf_path)
+        if local is not None:
+            name = f"{WaiverType(w.type).label.replace(' ', '_')}_Lien_Waiver_{w.subcontract.project.number}_{w.id}.pdf"
+            db.add(EmailAttachment(email_id=e.id, filename=name, content_type="application/pdf",
+                                   size=local.stat().st_size, path=w.generated_pdf_path))
+    db.flush()
+    db.refresh(e)
+
+
 def _attach_waiver_pdf(db: Session, e: EmailMessage, w: Waiver) -> None:
     for a in list(e.attachments):
         db.delete(a)
@@ -196,6 +212,51 @@ def _new_email(db: Session, **kw) -> EmailMessage:
     return e
 
 
+# ---------------------------------------------------------------- one email chain per sub, per job
+
+CHAIN_SKIP_KINDS = ("bounce", "supplier_list", "supplier_list_reminder", "supplier_list_reply")
+
+
+def chain_subject(sc) -> str:
+    """Every waiver email with a sub about a job goes on one thread with this subject."""
+    return f"{sc.project.name or sc.project.number} – {sc.vendor.name} – Lien Waivers"
+
+
+def chain_message(db: Session, sc, mb: Mailbox | None) -> EmailMessage | None:
+    """The latest message on the sub's waiver thread for this job (the one to reply on), from
+    the mailbox we send with. None when there isn't one yet."""
+    q = (select(EmailMessage).join(Waiver, EmailMessage.waiver_id == Waiver.id)
+         .where(Waiver.subcontract_id == sc.id, EmailMessage.status.in_(("sent", "received")),
+                EmailMessage.provider_thread_id.is_not(None), EmailMessage.found_in.is_(None),
+                EmailMessage.is_auto_reply.is_not(True), EmailMessage.kind.not_in(CHAIN_SKIP_KINDS))
+         .order_by(EmailMessage.id.desc()))
+    if mb is not None:
+        q = q.where(EmailMessage.mailbox_id == mb.id)
+    return db.scalars(q.limit(1)).first()
+
+
+def draft_on_chain(db: Session, w: Waiver, kind: str, body: str, actor: str = "system:mail",
+                   new_subject: str | None = None, everyone: bool = True) -> EmailMessage:
+    """An email to the sub on their waiver thread for this job: a reply to its latest message
+    (everyone on it, plus the waiver's own recipients), or the start of the thread."""
+    sc = w.subcontract
+    mb = mailboxes.sender_for_project(db, sc.project)
+    last = chain_message(db, sc, mb)
+    to, cc = recipients_for(w)
+    if last is not None:
+        e = draft_reply(db, last, kind, body=body, actor=actor, everyone=everyone)
+        e.waiver_id, e.token = w.id, token_for(w)
+        e.project_number, e.vendor_id = sc.project.number, sc.vendor_id
+        ours = [mb.email] if mb else []
+        e.to_addrs = _dedupe(list(e.to_addrs or []) + to, exclude=ours)
+        e.cc_addrs = _dedupe(list(e.cc_addrs or []) + cc, exclude=ours + e.to_addrs)
+        return e
+    return _new_email(db, kind=kind, waiver_id=w.id, project_number=sc.project.number, vendor_id=sc.vendor_id,
+                      mailbox_id=mb.id if mb else None, to_addrs=to, cc_addrs=cc,
+                      subject=new_subject or chain_subject(sc), body_text=body, token=token_for(w), created_by=actor,
+                      error=None if to else "No billing or PM email on this subcontract. Add a recipient before sending.")
+
+
 def queue_waiver_request(db: Session, w: Waiver, actor: str = "system:mail", fresh: bool = False) -> EmailMessage | None:
     """Draft the request email for a waiver that's ready (status draft). Idempotent.
     fresh: a new request even if one was sent before (a cancelled waiver brought back)."""
@@ -213,11 +274,10 @@ def queue_waiver_request(db: Session, w: Waiver, actor: str = "system:mail", fre
         return existing
     mb = mailboxes.sender_for_project(db, w.subcontract.project)
     r = templates.render(db, REQUEST_TEMPLATE[WaiverType(w.type)], merge_values(db, w, mb))
-    to, cc = recipients_for(w)
-    e = _new_email(db, kind="waiver_request", waiver_id=w.id, project_number=w.subcontract.project.number,
-                   vendor_id=w.subcontract.vendor_id, mailbox_id=mb.id if mb else None, to_addrs=to, cc_addrs=cc,
-                   subject=r.subject, body_text=r.body, token=token_for(w), created_by=actor,
-                   error=None if to else "No billing or PM email on this subcontract. Add a recipient before sending.")
+    # On the sub's one thread for this job (a reply when it exists, else a new email starting it).
+    e = draft_on_chain(db, w, "waiver_request", r.body, actor=actor)
+    if not e.to_addrs:
+        e.error = "No billing or PM email on this subcontract. Add a recipient before sending."
     _attach_waiver_pdf(db, e, w)
     maybe_auto_send(db, e)
     return e
@@ -230,7 +290,9 @@ def rerender_request_draft(db: Session, w: Waiver) -> None:
         if db.scalar(select(EmailEvent.id).where(EmailEvent.email_id == e.id, EmailEvent.action == "edited")):
             continue
         r = templates.render(db, REQUEST_TEMPLATE[WaiverType(w.type)], merge_values(db, w, e.mailbox))
-        e.subject, e.body_text = r.subject, r.body
+        e.body_text = r.body
+        if not e.in_reply_to:  # a reply keeps the thread's subject
+            e.subject = r.subject
 
 
 def refresh_draft_attachments(db: Session, w: Waiver) -> None:
@@ -517,6 +579,35 @@ def _after_send(db: Session, e: EmailMessage, actor: str) -> None:
         waivers.log_event(db, w, actor, "escalated", note=", ".join(e.to_addrs or []))
     elif e.kind == "correction":
         waivers.log_event(db, w, actor, "correction requested")
+    elif e.kind == "follow_up":
+        _after_follow_up(db, e, actor)
+
+
+def _after_follow_up(db: Session, e: EmailMessage, actor: str) -> None:
+    """A follow-up went out: count it on every waiver it covered, and on the waiver whose
+    suppliers it asked about."""
+    from app.waivers import service as waivers
+    ev = db.scalar(select(EmailEvent).where(EmailEvent.email_id == e.id, EmailEvent.action == "covers")
+                   .order_by(EmailEvent.id.desc()))
+    d = (ev.details or {}) if ev else {}
+    for item in d.get("waivers") or []:
+        w = db.get(Waiver, item.get("waiver_id"))
+        if w is None:
+            continue
+        stage = item.get("stage")
+        if stage == "escalation":
+            w.escalated_at = e.sent_at
+            w.reminder_count = max(w.reminder_count or 0, 2)
+            waivers.log_event(db, w, actor, "escalated", note=", ".join((e.to_addrs or []) + (e.cc_addrs or [])))
+        else:
+            w.reminder_count = max(w.reminder_count or 0, 1 if stage == "reminder_1" else 2)
+            waivers.log_event(db, w, actor, f"{(stage or 'reminder').replace('_', ' ')} sent", email_id=e.id)
+        w.last_reminder_at = e.sent_at
+    if d.get("supplier_for"):
+        s = db.get(Waiver, d["supplier_for"])
+        if s is not None:
+            waivers.log_event(db, s, actor, "supplier_followup", note="asked for supplier waivers through "
+                              + (d.get("supplier_through") or "the same date"), suppliers=d.get("suppliers"))
 
 
 def send_queued(db: Session) -> int:

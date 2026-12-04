@@ -555,34 +555,65 @@ def _vendor_on_tracked_project(db: Session, vendor_id: int) -> bool:
 
 
 def _match(db: Session, mb: Mailbox, msg: Incoming, known: EmailMessage | None, token, vendor: Vendor | None):
-    """Thread, then [LW-] tag, then the sender's one open waiver. A thread or tag pointing at a
-    waiver that's already accepted or cancelled falls through to the sub's open waiver (subs
-    often reply on last month's email); when the sub says "final", its open final wins."""
+    """Thread, then [LW-] tag, then the sender's open waiver. Each sub has one thread per job
+    that carries every waiver, so a reply on it goes to that job's open waiver: the only one, or
+    their final when they say "final", else the newest. A thread or tag pointing at a waiver
+    that's accepted or cancelled moves on to the open one. With nothing open, a signed copy goes
+    to the waiver we were about to send."""
+    from app.ctc.engine import order_key
+
     has_files = any(looks_like_waiver_file(a.filename) or a.filename.lower().endswith(".pdf") for a in msg.attachments)
+    text = (msg.subject or "") + " " + (msg.body_text or "")[:2000] + " " + " ".join(a.filename for a in msg.attachments)
+    says_final = bool(re.search(r"\bfinal\b", text, re.I))
     found, how = None, None
     if known is not None and known.waiver_id:
         found, how = db.get(Waiver, known.waiver_id), "thread"
     elif token and token.group(1).upper() == "LW":
         found, how = db.get(Waiver, int(token.group(2))), "token"
-    sub_vendor = found.subcontract.vendor_id if found is not None else (vendor.id if vendor is not None else None)
-    open_ws = open_waivers_for_vendor(db, sub_vendor) if sub_vendor else []
-    if found is not None and found.status in (WaiverStatus.ACCEPTED, WaiverStatus.VOID) and has_files:
-        others = [w for w in open_ws if w.id != found.id]
-        if len(others) == 1:
-            return others[0], f"{how}-moved"  # match_method holds 30 characters
-    if found is not None:
-        text = (msg.subject or "") + " " + (msg.body_text or "")[:2000] + " " + " ".join(a.filename for a in msg.attachments)
-        if re.search(r"\bfinal\b", text, re.I) and not WaiverType(found.type).is_final:
-            finals = [w for w in open_ws if WaiverType(w.type).is_final]
-            if len(finals) == 1:
-                return finals[0], f"{how}-final"
+
+    def pick(ws: list[Waiver]) -> Waiver | None:
+        if not ws:
+            return None
+        finals = [w for w in ws if WaiverType(w.type).is_final]
+        if says_final and finals:
+            ws = finals
+        return max(ws, key=lambda w: (w.sent_at or w.created_at, order_key(w.payable), w.id))
+
+    if found is not None and found.supplier_id is None:
+        sc = found.subcontract
+        open_here = [w for w in open_waivers_for_vendor(db, sc.vendor_id) if w.subcontract_id == sc.id]
+        is_open = found.status in (WaiverStatus.SENT, WaiverStatus.REJECTED)
+        if is_open and (len(open_here) == 1 or not open_here):
+            return found, how
+        if open_here:
+            chosen = pick(open_here)
+            if chosen.id == found.id:
+                return found, how
+            suffix = "-final" if says_final and WaiverType(chosen.type).is_final and not WaiverType(found.type).is_final \
+                else "-moved"
+            if not is_open and not has_files and found.status in (WaiverStatus.RECEIVED,):
+                return found, how  # words about the copy we're reviewing
+            return chosen, f"{how}{suffix}"  # match_method holds 30 characters
+        if found.status in (WaiverStatus.ACCEPTED, WaiverStatus.VOID, WaiverStatus.RECEIVED) and has_files:
+            unsent = [w for w in unsent_waivers_for_vendor(db, sc.vendor_id) if w.subcontract_id == sc.id]
+            w = newest_unsent(db, sc.vendor_id, text) if unsent else None
+            if w is not None and w.subcontract_id == sc.id:
+                return w, f"{how}-unsent"
         return found, how
+    if found is not None:
+        return found, how
+
+    sub_vendor = vendor.id if vendor is not None else None
+    open_ws = open_waivers_for_vendor(db, sub_vendor) if sub_vendor else []
     if len(open_ws) == 1:
         return open_ws[0], "sender"
+    if open_ws:
+        by_sc = {w.subcontract_id for w in open_ws}
+        if len(by_sc) == 1:  # one job: the same rule as on its thread
+            return pick(open_ws), "sender"
     if not open_ws and has_files and sub_vendor:
         # Sent before we asked (subs often send their waiver with the payment): the waiver we
         # were about to send them.
-        text = (msg.subject or "") + " " + (msg.body_text or "")[:2000] + " " + " ".join(a.filename for a in msg.attachments)
         w = newest_unsent(db, sub_vendor, text)
         if w is not None:
             return w, "sender-unsent"

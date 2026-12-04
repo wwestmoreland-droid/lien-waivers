@@ -143,20 +143,29 @@ def refresh_payable_reviews(db: Session) -> None:
 PARTIALS = (WaiverType.CONDITIONAL_PARTIAL, WaiverType.UNCONDITIONAL_PARTIAL)
 
 
-def paid_through(sc: Subcontract, p: Payable) -> Decimal:
-    """Everything paid to the sub on this job up to and including this payment (in paid-date
-    order). For a payment not made yet (a conditional partial), all payments so far plus this one."""
+def payments_through(sc: Subcontract, p: Payable) -> list[Payable]:
+    """The payments a partial waiver for this payment adds up: everything paid to the sub on this
+    job up to and including it (in paid-date order). For a payment not made yet (a conditional
+    partial), all payments so far, then this one."""
     def key(x: Payable):
         return (x.paid_date, order_key(x))
-    total = p.amount or Decimal(0)
+    out = []
     for x in sc.payables:
         if x.id == p.id or x.deleted_in_source or not x.paid_date:
             continue
         if (x.approval_status or "").strip().lower() == "rejected":
             continue
         if p.paid_date is None or key(x) <= key(p):
-            total += x.amount or Decimal(0)
-    return total
+            out.append(x)
+    out.sort(key=key)
+    if p.paid_date is None:
+        return out + [p]
+    return sorted(out + [p], key=key)
+
+
+def paid_through(sc: Subcontract, p: Payable) -> Decimal:
+    """Everything paid to the sub on this job up to and including this payment."""
+    return sum((x.amount or Decimal(0) for x in payments_through(sc, p)), Decimal(0))
 
 
 def amount_for(wtype: WaiverType, sc: Subcontract, p: Payable) -> Decimal | None:
@@ -565,6 +574,7 @@ def reject(db: Session, w: Waiver, actor: str, reason: str) -> None:
     if w.status != WaiverStatus.RECEIVED:
         raise ValueError("Only a received waiver can be rejected.")
     restore_requested_values(w)  # the correction asks for what we asked for
+    w.reminder_count = 0  # follow-ups start over from the send-back
     log_event(db, w, actor, "rejected", WaiverStatus.REJECTED.value, note=reason)
     audit(db, actor, "waiver.rejected", "waiver", w.id, reason=reason)
 

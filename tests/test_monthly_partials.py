@@ -69,7 +69,7 @@ def test_paid_invoices_wait_then_one_waiver_per_sub_goes_out(mail, monkeypatch):
     e = request_email(db, keep)
     assert e is not None and e.status == "draft"
     paid_before = Decimal("29647.80")  # Pay App 1, paid in October
-    assert keep.amount == paid_before + Decimal("775.50") and "$30,423.30" in e.subject
+    assert keep.amount == paid_before + Decimal("775.50") and "$30,423.30" in e.body_text
     assert waivers.held_partials(db) == []
     assert get_setting(db, "partials_released_month") == "2026-12"
 

@@ -152,7 +152,7 @@ def test_reminders_reply_all_including_people_looped_in(mail):
     w.sent_at = w.sent_at.replace(year=2026, month=10, day=1)
     db.commit()
     reminders.run(db, date(2026, 10, 8))
-    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "reminder_1"))
+    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "follow_up"))
     everyone = set(r.to_addrs) | set(r.cc_addrs or [])
     assert set(first_to) <= everyone and set(first_cc) <= everyone
     assert "pm@deltafire.com" in r.to_addrs                 # the person who replied

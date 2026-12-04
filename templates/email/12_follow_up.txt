@@ -1,0 +1,13 @@
+Subject: {project_name} – {vendor} – Lien Waivers
+
+Hi {first_name},
+
+Following up on what we still need from {vendor} for {project_name}:
+
+{items}
+
+[if attached] The waiver to sign is attached again.
+[if copied] I've copied others at {vendor} in case this went to the wrong person.
+
+Thanks,
+{signature}
