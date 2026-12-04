@@ -81,6 +81,11 @@ Rules for the reply:
 - Never promise a payment date, never say a payment is being held, and never give legal advice.
 - If they ask us to send waivers to someone else, say we'll update our records and send future
   waivers there.
+- Don't write out a list of invoices or payments yourself. When they ask which invoices or payments
+  the amount includes, or they question the amount, write a sentence that introduces the list
+  (for example "Here are the payments it includes:") and put [INVOICES] on its own line right
+  after it. We replace [INVOICES] with a bulleted list (invoice number, amount, paid date) and the
+  total, taken from our records. Use [INVOICES] at most once.
 - Plain and short, two to five sentences, like a person in AP writing to a vendor they know. No
   greeting and no sign-off (we add those). No em dashes, no exclamation points, no bold, no emoji,
   no bullet points. Don't use any of these phrases: {banned}.
@@ -233,6 +238,33 @@ def clean(text: str) -> str:
     return re.sub(r"[ \t]+", " ", " ".join(keep)).replace(" ,", ",").strip()
 
 
+PLACEHOLDER = "[INVOICES]"
+
+
+def invoice_list(w: Waiver) -> str:
+    """The payments the waiver adds up, one per line ("- invoice - amount - paid date"), and the total."""
+    from app.waivers import service as waivers
+    p = w.payable
+    if p is None:
+        return ""
+    pays = waivers.payments_through(w.subcontract, p)
+    total = sum((x.amount or 0 for x in pays), 0)
+    lines = [f"- {x.invoice_no or '(no invoice number)'} - {_m(x.amount)} - "
+             + (f"paid {_d(x.paid_date)}" if x.paid_date else "not paid yet") for x in pays]
+    return "\n".join(lines + ["", f"Total: {_m(total)}"])
+
+
+def with_invoice_list(w: Waiver, reply: str) -> str:
+    """Clean Claude's reply and put our own list of payments where it asked for one."""
+    if PLACEHOLDER not in reply:
+        return clean(reply)
+    before, _, after = reply.partition(PLACEHOLDER)
+    after = after.replace(PLACEHOLDER, "")
+    listing = invoice_list(w)
+    parts = [clean(before), listing, clean(after)]
+    return "\n\n".join(x for x in parts if x)
+
+
 def _to_supplier(db: Session, e: EmailMessage) -> bool:
     """The question came from one of the sub's suppliers: we never write to suppliers."""
     addr = (e.from_addr or "").lower()
@@ -285,7 +317,7 @@ def decide(db: Session, w: Waiver, e: EmailMessage, words: str, client=None,
     action = found.get("action")
     if action not in ("answer", "check_first", "wait"):
         return None
-    reply = clean(found.get("reply") or "")
+    reply = with_invoice_list(w, found.get("reply") or "")
     if action != "wait" and not reply:
         return None
     return Decision(action, (found.get("summary") or "").strip()[:200], reply, (found.get("check") or "").strip()[:300])

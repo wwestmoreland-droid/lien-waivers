@@ -271,3 +271,28 @@ def test_draft_a_reply_button(mail, monkeypatch):
     assert "$3,587.00" in a.body_text
     db.expire_all()
     assert db.get(ReviewItem, q.id).status == "resolved"
+
+
+def test_invoices_are_listed_one_per_line_from_our_records(mail, monkeypatch):
+    """Claude writes the sentences; the list of payments (invoice - amount - paid date) and the
+    total come from our records, one per line."""
+    from app.waivers import service as waivers
+    fake = FakeClaude(reply="The amount is the total we've paid you on this job. Here are the payments it "
+                            "includes:\n[INVOICES]\nWe're also checking our records against your number, and "
+                            "if anything is off we'll send a corrected waiver.")
+    monkeypatch.setattr(answer, "get_client", lambda: fake)
+    db = mail.db
+    w, e = send_request(mail)
+    reply(mail, e, body="How did you get this amount? Which invoices does it include?")
+    [a] = answers(db)
+    w = W(db, w)
+    pays = waivers.payments_through(w.subcontract, w.payable)
+    assert pays and "[INVOICES]" not in a.body_text
+    lines = [ln for ln in a.body_text.splitlines() if ln.startswith("- ")]
+    assert len(lines) == len(pays)
+    p = w.payable
+    assert f"- {p.invoice_no} - {templates.money(p.amount)} - paid {p.paid_date:%b} {p.paid_date.day}, {p.paid_date:%Y}" in lines
+    assert f"Total: {templates.money(w.amount)}" in a.body_text
+    assert "Here are the payments it includes:\n\n- " in a.body_text
+    assert a.body_text.index("Total:") < a.body_text.index("We're also checking")
+    assert templates.lint(a.body_text) == []
