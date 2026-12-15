@@ -22,8 +22,10 @@ from app.services import filestore
 from app.services.reviews import upsert_review
 from app.waivers.types import WaiverStatus
 
-LOGO = re.compile(r"^(image\d{3}|logo|outlook-|signature|sig\d*|facebook|twitter|linkedin|instagram)[\w-]*\.(png|jpe?g|gif)$",
-                  re.I)
+# Named like a logo. Generic names ("image001.png", "Outlook-xyz.png", "embedded-image-1.jpg") aren't
+# enough: Outlook and phones name every pasted picture that way, signed waivers included, so
+# those are told apart by size and shape (looks_like_logo).
+LOGO = re.compile(r"^(logo|signature|sig\d*|facebook|twitter|linkedin|instagram|x-logo)[\w-]*\.(png|jpe?g|gif)$", re.I)
 SMALL_IMAGE = 15_000      # bytes; real photos of a signed page are far bigger than a logo
 TINY_FILE = 16       # bytes; an empty or broken file
 LINKS = re.compile(r"https?://\S*(docusign|dropbox|drive\.google|onedrive|sharepoint|box\.com|wetransfer|adobe|"
