@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db.models import (
     EmailAttachment,
+    EmailEvent,
     EmailMessage,
     Mailbox,
     Project,
@@ -260,8 +261,15 @@ def file_waiting_replies(db: Session, days: int = 45) -> int:
         if w.status == WaiverStatus.REJECTED and w.received_at and e.received_at and \
                 _aware(e.received_at) <= _aware(w.received_at):
             continue  # the copy that was rejected; wait for a new one
+        from app.mail import replies
+        fresh = 0
         if not e.attachments:
-            _refetch_attachments(db, e)
+            fresh = _refetch_attachments(db, e)
+        elif not replies.candidates(db, w, e)[0] and not db.scalar(select(EmailEvent.id).where(
+                EmailEvent.email_id == e.id, EmailEvent.action == "refetched")):
+            # Saved before pictures pasted into the email body were downloaded: fetch it once more.
+            outbound.log_email(db, e, "system:mail", "refetched")
+            fresh = _refetch_attachments(db, e)
         if not any(a.is_pdf or a.is_image for a in e.attachments):
             continue
         from app.mail import unsigned
@@ -269,9 +277,9 @@ def file_waiting_replies(db: Session, days: int = 45) -> int:
             continue  # the sub said it isn't signed yet (or sent our own copy back)
         if _marked_not_signed_after(db, w, e):
             continue  # a person (or the recheck) already said what came in isn't the signed copy
-        if db.scalar(select(ReviewItem.id).where(ReviewItem.ref_type == "email", ReviewItem.ref_id == e.id).limit(1)):
-            continue  # the app already asked a person about this email
-        from app.mail import replies
+        if not fresh and db.scalar(select(ReviewItem.id).where(ReviewItem.ref_type == "email",
+                                                               ReviewItem.ref_id == e.id).limit(1)):
+            continue  # the app already asked a person about this email (unless new files just came down)
         files = [a for a in replies.candidates(db, w, e)[0] if not replies.already_filed(db, w, a)]
         if not files:
             continue  # its files are already on file (e.g. placed on the sub's other waiver)
@@ -327,19 +335,22 @@ def _aware(d: datetime) -> datetime:
     return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 
-def _refetch_attachments(db: Session, e: EmailMessage) -> None:
+def _refetch_attachments(db: Session, e: EmailMessage) -> int:
+    """Download the email's files again; returns how many new ones were saved."""
     mb = db.get(Mailbox, e.mailbox_id) if e.mailbox_id else None
     if mb is None or mb.status != "connected" or not e.provider_message_id:
-        return
+        return 0
     try:
         msg = mailboxes.provider_for(mb).get_message(e.provider_message_id)
     except Exception as exc:
         log.warning("mail.refetch_failed", email_id=e.id, error=str(exc)[:200])
-        return
-    if not msg.attachments:
-        return
+        return 0
+    have = {(a.filename, a.size) for a in e.attachments}
+    new = [a for a in msg.attachments if (a.filename[:500], a.size) not in have]
+    if not new:
+        return 0
     folder = get_settings().data_dir / "emails" / str(e.id)
-    for i, a in enumerate(_iphone_photos_as_jpeg(x) for x in msg.attachments):
+    for i, a in enumerate((_iphone_photos_as_jpeg(x) for x in new), start=len(e.attachments)):
         safe = "".join(ch for ch in Path(a.filename).name if ch.isalnum() or ch in "._- ")[-150:] or "attachment"
         path = folder / f"{i}-{safe}"
         filestore.write(db, path, a.data)
@@ -347,6 +358,7 @@ def _refetch_attachments(db: Session, e: EmailMessage) -> None:
                                size=a.size, path=str(path)))
     db.flush()
     db.refresh(e)
+    return len(new)
 
 
 MAX_RETRIES = 5

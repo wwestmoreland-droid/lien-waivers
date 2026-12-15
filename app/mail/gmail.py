@@ -162,6 +162,10 @@ class GmailProvider:
             mime = part.get("mimeType", "")
             body = part.get("body", {})
             filename = part.get("filename") or ""
+            if not filename and (mime.startswith("image/") or mime == "application/pdf") \
+                    and (body.get("attachmentId") or body.get("data")):
+                # A picture pasted into the email body (Outlook, iPhone, Gmail): no file name.
+                filename = embedded_name(mime, len(atts) + 1)
             if filename and not attachments:
                 pass  # only the text was asked for (e.g. to read a signature)
             elif filename:
@@ -178,6 +182,8 @@ class GmailProvider:
                 walk(p)
 
         walk(payload)
+        if attachments:
+            atts += data_uri_images("\n".join(htmls), start=len(atts) + 1)
         return self._incoming(data, body="\n".join(texts) if texts else _html_to_text("\n".join(htmls)),
                               attachments=atts)
 
@@ -272,3 +278,28 @@ class GmailProvider:
             self.http.post(REVOKE_URL, params={"token": self.refresh_token})
         except httpx.HTTPError:
             log.warning("gmail.revoke_failed", mailbox=self.email)
+
+
+EXT = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/gif": "gif", "image/heic": "heic",
+       "image/heif": "heif", "image/tiff": "tif", "image/webp": "webp", "image/bmp": "bmp", "application/pdf": "pdf"}
+
+
+def embedded_name(mime: str, n: int) -> str:
+    return f"embedded-image-{n}.{EXT.get(mime.lower(), mime.split('/')[-1] or 'bin')}"
+
+
+DATA_URI = re.compile(r"""src\s*=\s*["']data:(image/[\w.+-]+);base64,([A-Za-z0-9+/=\s]+)["']""", re.I)
+
+
+def data_uri_images(html: str, start: int = 1) -> list[InAttachment]:
+    """Pictures written straight into the email's HTML (src="data:image/...;base64,...")."""
+    import base64
+    out = []
+    for mime, b64 in DATA_URI.findall(html or ""):
+        try:
+            data = base64.b64decode("".join(b64.split()))
+        except ValueError:
+            continue
+        if data:
+            out.append(InAttachment(filename=embedded_name(mime, start + len(out)), content_type=mime.lower(), data=data))
+    return out
