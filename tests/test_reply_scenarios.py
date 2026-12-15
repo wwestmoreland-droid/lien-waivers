@@ -290,15 +290,14 @@ def _ro(mail):
 
 
 @pytest.mark.parametrize("subject", ["Signed [LW-{id}]", "Lien waiver", "Palatine docs"])
-def test_ap_copies_reach_a_person(mail, subject):
+def test_ap_copies_are_filed(mail, subject):
     db = mail.db
     box = _ro(mail)
     w, e = send_request(mail)
     box.deliver(from_addr="ap@deltafire.com", subject=subject.format(id=w.id), to=["ap@buildoutpros.com"],
                 recipients_all=["ap@buildoutpros.com"], attachments=[InAttachment("scan0001.pdf", "application/pdf", PDF)])
     inbound.poll_all(db)
-    assert W(db, w).status == WaiverStatus.SENT  # read-only: a person files it
-    assert asked(db, "found_in_ap") is not None
+    assert W(db, w).status == WaiverStatus.RECEIVED  # filed on its own; a person still reviews it
 
 
 # ---------------------------------------------------------------- reminders

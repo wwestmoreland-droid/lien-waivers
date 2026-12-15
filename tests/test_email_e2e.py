@@ -167,7 +167,7 @@ def test_readonly_source_found_in_ap(mail):
     # Personal mail to Will: ignored.
     box.deliver(from_addr="ap@deltafire.com", subject=f"waiver [LW-{w.id}]", to=["wwestmoreland@buildoutpros.com"],
                 attachments=[InAttachment("w.pdf", "application/pdf", PDF)])
-    # Mail sent to ap@ (forwarded to Will): kept and tagged, but not auto-filed.
+    # Mail sent to ap@ (forwarded to Will): kept, tagged and filed (it still waits for review).
     box.deliver(from_addr="ap@deltafire.com", subject=f"waiver [LW-{w.id}]", to=["ap@buildoutpros.com"],
                 recipients_all=["ap@buildoutpros.com", "wwestmoreland@buildoutpros.com"],
                 attachments=[InAttachment("w.pdf", "application/pdf", PDF)])
@@ -175,10 +175,15 @@ def test_readonly_source_found_in_ap(mail):
     db.expire_all()
     found = db.scalars(select(EmailMessage).where(EmailMessage.mailbox_id == ro.id)).all()
     assert len(found) == 1 and found[0].found_in == "ap@" and found[0].waiver_id == w.id
-    assert db.get(Waiver, w.id).status == WaiverStatus.SENT  # a person files it
-    assert box.thread_labels == {} and box.read == {}         # read-only mailbox untouched
-    assert inbound.receive_waiver_copy(db, db.get(Waiver, w.id), found[0], "ap")
-    assert db.get(Waiver, w.id).status == WaiverStatus.RECEIVED
+    assert db.get(Waiver, w.id).status == WaiverStatus.RECEIVED  # filed, waiting for review
+    assert box.thread_labels == {} and box.read == {}            # read-only mailbox untouched
+    assert any("found in ap@" in (ev.note or "") for ev in db.get(Waiver, w.id).events)
+    # The same copy reaching the Sender mailbox too isn't filed again.
+    mail.box.deliver(from_addr="ap@deltafire.com", subject="Re: " + e.subject, thread_id=e.provider_thread_id,
+                     in_reply_to=e.rfc_message_id, attachments=[InAttachment("w.pdf", "application/pdf", PDF)])
+    inbound.poll_all(db)
+    db.expire_all()
+    assert [ev.action for ev in db.get(Waiver, w.id).events].count("received") == 1
 
 
 def test_reminders_and_escalation(mail):

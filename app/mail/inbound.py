@@ -5,6 +5,8 @@ Anything unmatched lands in the Unmatched inbox. Read-only mailboxes are never c
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -177,6 +179,14 @@ def poll_all(db: Session) -> dict:
     except Exception:
         log.exception("mail.file_waiting_failed")
         db.rollback()
+    try:
+        # A follow-up waiting to go out no longer asks for what just came in.
+        from app.mail import reminders
+        stats["follow_ups_updated"] = reminders.refresh_pending(db)
+        db.commit()
+    except Exception:
+        log.exception("mail.refresh_follow_ups_failed")
+        db.rollback()
     outbound.send_queued(db)
     db.commit()
     return stats
@@ -261,12 +271,16 @@ def file_waiting_replies(db: Session, days: int = 45) -> int:
             continue  # a person (or the recheck) already said what came in isn't the signed copy
         if db.scalar(select(ReviewItem.id).where(ReviewItem.ref_type == "email", ReviewItem.ref_id == e.id).limit(1)):
             continue  # the app already asked a person about this email
+        from app.mail import replies
+        files = [a for a in replies.candidates(db, w, e)[0] if not replies.already_filed(db, w, a)]
+        if not files:
+            continue  # its files are already on file (e.g. placed on the sub's other waiver)
         reason = unsigned.reason_not_signed(db, w, e)
         if reason:
             unsigned.note_reply(db, w, e, reason)
             continue
         with db.begin_nested():
-            if receive_waiver_copy(db, w, e, actor="system:mail"):
+            if receive_waiver_copy(db, w, e, actor="system:mail", files=files):
                 outbound.log_email(db, e, "system:mail", "filed_as_signed_copy", waiver_id=w.id)
                 filed += 1
     return filed
@@ -440,8 +454,9 @@ def worth_reading(db: Session, mb: Mailbox, meta: Incoming) -> bool:
         return False
     if _list_reply_without_tag(db, vendor, meta) is not None:
         return True
-    # Attachment names aren't in the headers, so a sub that owes us a waiver is read in full.
-    return subject_waiverish or bool(open_waivers_for_vendor(db, vendor.id))
+    # Attachment names aren't in the headers, so a sub that owes us a waiver (or has one about
+    # to go out, which they often sign before we ask) is read in full.
+    return subject_waiverish or bool(open_waivers_for_vendor(db, vendor.id) or unsent_waivers_for_vendor(db, vendor.id))
 
 
 def _known_thread(db: Session, mb: Mailbox, thread_id: str) -> EmailMessage | None:
@@ -475,7 +490,7 @@ def process(db: Session, mb: Mailbox, msg: Incoming, provider=None) -> EmailMess
     waiverish = bool(WAIVER_WORDS.search((msg.subject or "") + " " + " ".join(a.filename for a in msg.attachments)))
     tracked_vendor = vendor is not None and _vendor_on_tracked_project(db, vendor.id)
 
-    owes = tracked_vendor and bool(open_waivers_for_vendor(db, vendor.id))
+    owes = tracked_vendor and bool(open_waivers_for_vendor(db, vendor.id) or unsent_waivers_for_vendor(db, vendor.id))
     if readonly:
         keep = bool(token) or (tracked_vendor and has_files and (waiverish or owes))
     else:
@@ -536,6 +551,13 @@ def process(db: Session, mb: Mailbox, msg: Incoming, provider=None) -> EmailMess
     if w and not e.is_auto_reply:
         from app.mail import replies
         replies.handle(db, w, e, sender_vendor.id if sender_vendor else None, readonly)
+    elif w is None and not e.is_auto_reply and tracked_vendor and (has_files or waiverish):
+        # From a sub, about a waiver, but it can't be tied to one: never left silent.
+        from app.mail import replies
+        what = "sent files" if has_files else "emailed about a waiver"
+        replies.ask(db, "unmatched_copy", e, None, f"{vendor.name} {what} on a new email "
+                                                   f'("{(msg.subject or "no subject")[:80]}"), and it isn\'t clear which '
+                                                   "waiver it's for. Open it and link it to the right waiver.")
     outbound.log_email(db, e, "system:mail", "received", matched_by=method, found_in=e.found_in)
     return e
 
@@ -577,7 +599,7 @@ def _match(db: Session, mb: Mailbox, msg: Incoming, known: EmailMessage | None, 
         finals = [w for w in ws if WaiverType(w.type).is_final]
         if says_final and finals:
             ws = finals
-        return max(ws, key=lambda w: (w.sent_at or w.created_at, order_key(w.payable), w.id))
+        return max(ws, key=lambda w: (_aware(w.sent_at or w.created_at), order_key(w.payable), w.id))
 
     if found is not None and found.supplier_id is None:
         sc = found.subcontract
@@ -611,6 +633,13 @@ def _match(db: Session, mb: Mailbox, msg: Incoming, known: EmailMessage | None, 
         by_sc = {w.subcontract_id for w in open_ws}
         if len(by_sc) == 1:  # one job: the same rule as on its thread
             return pick(open_ws), "sender"
+        named = [w for w in open_ws if names_job(text, w.subcontract.project)]
+        if len({w.subcontract_id for w in named}) == 1:  # the email names the job
+            return pick(named), "sender-job"
+        if has_files:
+            # Several jobs and no way to tell from the email: the files are read, and each goes
+            # to the waiver it matches (file_each). Nothing is filed on a guess alone.
+            return pick(open_ws), "sender-guess"
     if not open_ws and has_files and sub_vendor:
         # Sent before we asked (subs often send their waiver with the payment): the waiver we
         # were about to send them.
@@ -719,65 +748,140 @@ def _store(db: Session, mb: Mailbox, msg: Incoming, direction: str, status: str)
 def receive_waiver_copy(db: Session, w: Waiver, e: EmailMessage, actor: str,
                         attachment: EmailAttachment | None = None, files: list | None = None) -> bool:
     """File the returned copy against the waiver and run the advisory check. Only usable files
-    count (not our own PDF, logos or empty files). When the sub has suppliers, each file is
-    checked: supplier waivers are filed under that supplier."""
-    from app.mail import replies, verify
-    from app.suppliers import service as suppliers
-    from app.waivers import service as waivers
+    count (not our own PDF, logos or empty files). With several files, each one goes to the
+    waiver it is (see file_each). Given one attachment (a person clicked File), just that one."""
+    from app.mail import replies
 
     if w.status in (WaiverStatus.ACCEPTED, WaiverStatus.VOID):
         return False
-    if files is None and attachment is None:
+    if attachment is not None:
+        from app.mail import verify
+        return _file_one(db, w, e, actor, attachment, verify.verify(w, attachment), w)
+    if files is None:
         files = replies.candidates(db, w, e)[0]
-    if attachment is None and not w.supplier_id and suppliers.active(db, w.subcontract):
-        return _receive_with_suppliers(db, w, e, actor, files)
-    att = attachment or (files[0] if files else None)
-    if att is None:
-        return False
+    return w.id in file_each(db, w, e, actor, files).filed
+
+
+# ---------------------------------------------------------------- which waiver a file is
+
+def candidate_waivers(db: Session, w: Waiver) -> list[Waiver]:
+    """Every waiver a signed file from this sub could be: still owed (sent or sent back) or not
+    sent yet, on any of their tracked jobs. The matched waiver comes first."""
+    vid = w.subcontract.vendor_id
+    out = {w.id: w} if w.status not in (WaiverStatus.ACCEPTED, WaiverStatus.VOID) else {}
+    for x in open_waivers_for_vendor(db, vid) + unsent_waivers_for_vendor(db, vid):
+        out.setdefault(x.id, x)
+    return list(out.values())
+
+
+def _job_words(project: Project) -> list[str]:
+    """How a job may be written on a form or in an email: its number, its name, and its name
+    without the city ("Cannon Creek - Dunlap, TN" -> "cannon creek")."""
+    words = [str(project.number or "").lower()]
+    name = (project.name or "").lower().strip()
+    if name:
+        words += [name, re.split(r"\s+[-–]\s+", name)[0].strip()]
+    return [x for x in words if len(x) >= 4]
+
+
+def names_job(text: str, project: Project) -> bool:
+    text = (text or "").lower()
+    return bool(text) and any(x in text or (len(text) >= 6 and text in x) for x in _job_words(project))
+
+
+def best_fit(found: dict, ws: list[Waiver]) -> Waiver | None:
+    """The waiver whose amount, through date, form and job match what the file says. None when
+    nothing fits well or two fit equally (then a person decides)."""
+    from app.mail import verify
+    amt = verify._to_decimal(found.get("amount"))
+    thr = found.get("through_date")
+    typ = found.get("waiver_type")
+    job = found.get("project_name_on_form") or ""
+    scored = []
+    for x in ws:
+        t = WaiverType(x.type)
+        score = 0
+        if amt is not None and x.amount is not None and amt == x.amount:
+            score += 3
+        if thr and x.through_date and not t.is_final and thr == x.through_date.isoformat():
+            score += 3
+        if typ and typ != "unknown" and typ == t.value.lower():
+            score += 1
+        if job and names_job(job, x.subcontract.project):
+            score += 2
+        scored.append((score, x))
+    scored.sort(key=lambda i: -i[0])
+    if not scored or scored[0][0] < 3 or (len(scored) > 1 and scored[1][0] == scored[0][0]):
+        return None
+    return scored[0][1]
+
+
+def _file_one(db: Session, w: Waiver, e: EmailMessage, actor: str, att: EmailAttachment, result: dict,
+              read_for: Waiver) -> bool:
+    """File one signed copy on waiver w. result is the automatic check, made against read_for;
+    when that's another waiver, the problems are worked out again against w."""
+    from app.mail import verify
+    from app.waivers import service as waivers
+
     data = filestore.read(db, att.path)
-    if not data:
+    if not data or w.status in (WaiverStatus.ACCEPTED, WaiverStatus.VOID):
         return False
+    unsent = w.status in (WaiverStatus.DRAFT, WaiverStatus.NEEDS_REVIEW)
     try:
         waivers.mark_received(db, w, actor, att.filename, data)
     except ValueError:
         return False
+    found = result.get("found")
     tmpl = waivers.registry().templates.get(w.template_key or "")
-    result = verify.verify(w, att)
-    if result.get("found") is not None and tmpl is not None and not tmpl.notary_required:
-        result["problems"] = verify.compare(w, result["found"], notary_required=False)
+    notary = tmpl is None or tmpl.notary_required
+    if found is not None and (read_for.id != w.id or not notary):
+        found = dict(found)
+        if read_for.id != w.id and found.get("project_name_on_form"):
+            found["project_matches"] = names_job(found["project_name_on_form"], w.subcontract.project)
+        result = dict(result) | {"found": found}
+        result["problems"] = verify.compare(w, found, notary_required=notary)
         result["status"] = "issues" if result["problems"] else "looks_good"
     w.verification = result | {"email_id": e.id, "attachment_id": att.id}
     waivers.log_event(db, w, actor, "checked", note=result.get("status"))
     waivers.apply_signed_values(db, w, actor)
-    waivers.straighten(db, w, (result.get("found") or {}).get("upright_turn"), actor)
+    waivers.straighten(db, w, (found or {}).get("upright_turn"), actor)
+    if unsent:
+        waivers.settle_early_copy(db, w, actor)
     return True
 
 
-def _receive_with_suppliers(db: Session, w: Waiver, e: EmailMessage, actor: str, files: list | None = None) -> bool:
-    """The sub's email may carry its suppliers' waivers too. Check each attachment; file the sub's
-    own as its waiver and each supplier's under that supplier. Without the automatic check, the
-    first attachment is taken as the sub's (as before)."""
+@dataclass
+class Filed:
+    filed: dict          # waiver id -> attachment filed on it
+    handled: set         # attachment ids taken care of (filed, a supplier's, or not a waiver)
+
+
+def file_each(db: Session, w: Waiver, e: EmailMessage, actor: str, files: list, sure: bool = True) -> Filed:
+    """Every signed file in the email goes where it belongs. Each one is read (the automatic
+    check): a supplier's waiver goes under that supplier, and the sub's own go to the waiver
+    each one matches (amount, through date, form, job), so two waivers signed in one email
+    are both filed. w, the waiver the email was matched to, takes a file nothing else fits.
+    Without the check, the first file goes to w (only when the match is sure), as before."""
     from app.mail import verify
     from app.suppliers import service as suppliers
-    from app.waivers import service as waivers
 
-    if files is None:
-        from app.mail import replies
-        files = replies.candidates(db, w, e)[0]
-    own_filed = False
+    tracked = bool(suppliers.active(db, w.subcontract))
+    cands = candidate_waivers(db, w)
+    out = Filed({}, set())
+    not_waivers = []
     for att in files:
         result = verify.verify(w, att)
         found = result.get("found")
         if found is None:
-            # Not checked (no API key, or an error). A file named after one of the sub's suppliers
-            # is that supplier's; otherwise the first one is taken as the sub's own.
-            s = suppliers.supplier_named_in(db, w.subcontract, att.filename)
+            s = suppliers.supplier_named_in(db, w.subcontract, att.filename) if tracked else None
             if s is not None:
                 suppliers.file_supplier_waiver(db, w, s, att, result | {"found": {}}, actor)
-            elif not own_filed:
-                own_filed = receive_waiver_copy(db, w, e, actor, attachment=att)
+                out.handled.add(att.id)
+            elif sure and w.id not in out.filed and _file_one(db, w, e, actor, att, result, w):
+                out.filed[w.id] = att
+                out.handled.add(att.id)
             continue
-        if found.get("is_supplier_waiver"):
+        if found.get("is_supplier_waiver") and tracked:
             s = suppliers.match_supplier(db, w.subcontract, found.get("signer_company"))
             if s is not None:
                 suppliers.file_supplier_waiver(db, w, s, att, result, actor)
@@ -786,22 +890,25 @@ def _receive_with_suppliers(db: Session, w: Waiver, e: EmailMessage, actor: str,
                               f"A supplier waiver from {found.get('signer_company') or 'an unknown company'} came in with "
                               f"{w.subcontract.vendor.name}'s email, but they aren't on {w.subcontract.vendor.name}'s "
                               "supplier list. Add them, then file it from the email.", True)
+            out.handled.add(att.id)
             continue
-        if own_filed:
+        if found.get("is_lien_waiver", True) is False:
+            not_waivers.append((att, result))
             continue
-        data = filestore.read(db, att.path)
-        if data is None:
-            continue
-        try:
-            waivers.mark_received(db, w, actor, att.filename, data)
-        except ValueError:
-            continue
-        w.verification = result | {"email_id": e.id, "attachment_id": att.id}
-        waivers.log_event(db, w, actor, "checked", note=result.get("status"))
-        waivers.apply_signed_values(db, w, actor)
-        waivers.straighten(db, w, found.get("upright_turn"), actor)
-        own_filed = True
-    return own_filed
+        left = [c for c in cands if c.id not in out.filed]
+        target = best_fit(found, left) if len(cands) > 1 else None
+        if target is None and w.id not in out.filed and (sure or len(cands) == 1):
+            target = w
+        if target is not None and _file_one(db, target, e, actor, att, result, w):
+            out.filed[target.id] = att
+            out.handled.add(att.id)
+    # Files the check says aren't a lien waiver (an invoice, a check stub) are left alone, unless
+    # nothing else came: then the first one is filed anyway and the check's note says what it is.
+    for att, result in not_waivers:
+        if not out.filed and sure and _file_one(db, w, e, actor, att, result, w):
+            out.filed[w.id] = att
+        out.handled.add(att.id)
+    return out
 
 
 def _bounce_original(db: Session, mb: Mailbox, msg: Incoming) -> EmailMessage | None:

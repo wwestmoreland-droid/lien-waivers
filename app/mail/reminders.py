@@ -119,6 +119,67 @@ def supplier_gap(db: Session, sc: Subcontract, today: date | None = None,
     return None
 
 
+def covered_by_newer(db: Session, w: Waiver) -> Waiver | None:
+    """A newer signed waiver from the sub that already covers this one: an unconditional final,
+    or an unconditional partial through the same date or later (partials are for the total
+    paid to date). Then there's nothing to follow up on for this one."""
+    t = WaiverType(w.type)
+    for x in db.scalars(select(Waiver).where(
+            Waiver.subcontract_id == w.subcontract_id, Waiver.supplier_id.is_(None), Waiver.id != w.id,
+            Waiver.signed_pdf_path.is_not(None),
+            Waiver.status.in_((WaiverStatus.RECEIVED.value, WaiverStatus.ACCEPTED.value)))):
+        xt = WaiverType(x.type)
+        if xt == WaiverType.UNCONDITIONAL_FINAL:
+            return x
+        if xt == WaiverType.UNCONDITIONAL_PARTIAL and not t.is_final and x.through_date and w.through_date \
+                and x.through_date >= w.through_date:
+            return x
+    return None
+
+
+def still_owed(db: Session, w: Waiver) -> bool:
+    return w.status in (WaiverStatus.SENT, WaiverStatus.REJECTED) and covered_by_newer(db, w) is None
+
+
+def _covers(db: Session, e: EmailMessage) -> dict:
+    from app.db.models import EmailEvent
+    ev = db.scalar(select(EmailEvent).where(EmailEvent.email_id == e.id, EmailEvent.action == "covers")
+                   .order_by(EmailEvent.id.desc()))
+    return (ev.details or {}) if ev else {}
+
+
+def refresh(db: Session, e: EmailMessage, actor: str = "system:reminders") -> EmailMessage | None:
+    """A follow-up waiting to go out, checked against what's come in since it was drafted. Still
+    right: returned as is. Something it asks for came in: replaced by one asking only for what's
+    still owed (returned), or discarded when nothing is (None)."""
+    d = _covers(db, e)
+    items = [(db.get(Waiver, i.get("waiver_id")), i.get("stage")) for i in d.get("waivers") or []]
+    keep = [(w, st) for w, st in items if w is not None and still_owed(db, w)]
+    sup, had_sup = None, d.get("supplier_for")
+    if had_sup:
+        s = db.get(Waiver, had_sup)
+        g = supplier_gap(db, s.subcontract) if s is not None else None
+        sup = g if g is not None and g[0].id == s.id else None
+    same_sup = (sup[1] and sorted(x.id for x in sup[1]) == sorted(d.get("suppliers") or [])) if sup else not had_sup
+    if len(keep) == len(items) and same_sup:
+        return e
+    e.status = "discarded"
+    outbound.log_email(db, e, actor, "discarded", reason="something it asked for came in")
+    if not keep and sup is None:
+        return None
+    sc = (keep[0][0] if keep else sup[0]).subcontract
+    return draft_follow_up(db, sc, keep, sup, actor)
+
+
+def refresh_pending(db: Session, actor: str = "system:reminders") -> int:
+    """Every follow-up waiting in Ready to send, brought up to date. Returns how many changed."""
+    n = 0
+    for e in db.scalars(select(EmailMessage).where(EmailMessage.kind == "follow_up",
+                                                   EmailMessage.status.in_(("draft", "queued", "failed")))).all():
+        n += refresh(db, e, actor) is not e
+    return n
+
+
 def _pending_follow_up(db: Session, sc: Subcontract) -> bool:
     return db.scalar(select(EmailMessage.id).join(Waiver, EmailMessage.waiver_id == Waiver.id).where(
         Waiver.subcontract_id == sc.id, EmailMessage.kind == "follow_up",
@@ -195,10 +256,13 @@ def run(db: Session, today: date | None = None) -> dict:
     escalation_day = int(get_setting(db, "escalation_day"))
     _retire_internal_escalations(db)
     _retire_legacy_drafts(db)
+    refresh_pending(db)
     due: dict[int, list[tuple[Waiver, str]]] = {}
     for w in db.scalars(select(Waiver).join(Subcontract).join(Project).where(
             Project.is_tracked.is_(True), Waiver.status.in_((WaiverStatus.SENT.value, WaiverStatus.REJECTED.value)),
             Waiver.sent_at.is_not(None), Waiver.supplier_id.is_(None)).order_by(Waiver.id)):
+        if covered_by_newer(db, w) is not None:
+            continue  # a newer signed waiver already covers it
         stage = _due_stage(db, w, today, reminder_days, escalation_day)
         if stage:
             due.setdefault(w.subcontract_id, []).append((w, stage))

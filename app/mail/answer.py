@@ -27,7 +27,7 @@ KIND = "answer"
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["action", "summary", "reply", "check"],
+    "required": ["action", "summary", "reply", "check", "attach_waiver", "send_waivers_to"],
     "properties": {
         "action": {"type": "string", "enum": ["answer", "check_first", "wait"],
                    "description": "answer: we can reply from the facts. check_first: reply, but someone here has "
@@ -37,6 +37,12 @@ SCHEMA = {
                                                    "Empty when action is wait."},
         "check": {"type": "string", "description": "For check_first: what a person here should confirm before "
                                                    "sending, in one sentence. Empty otherwise."},
+        "attach_waiver": {"type": "boolean",
+                          "description": "Attach the waiver(s) they still owe us to our reply: they can't find it, "
+                                         "didn't get it, need another copy, or need it again for any reason."},
+        "send_waivers_to": {"type": ["string", "null"],
+                            "description": "The email address they asked us to send waivers to from now on, exactly "
+                                           "as written in their email. Null when they didn't ask for that."},
     },
 }
 
@@ -57,17 +63,23 @@ How our waivers work:
   them to us. We never contact the sub's suppliers ourselves.
 
 Decide the action:
-- wait: most replies. They're working on it, they forwarded it to billing or the owner, they'll
-  sign or notarize it soon, they're out until a date, they said thanks or okay, or they're only
+- wait: they're working on it, they forwarded it to billing or the owner, they'll sign or
+  notarize it soon, they're out until a date, they said thanks or okay, or they're only
   confirming they got it. Nothing in it needs an answer from us. Don't reply just to acknowledge;
-  our reminders keep going on their own. Leave reply and check empty.
-- answer: they asked a question or asked us to do something, and the facts above answer it (what
-  the amount covers, which invoices or payments it includes, the through date, whether it needs a
-  notary, where to send it, what we still need from them, the status of a waiver they sent).
-- check_first: they asked something the facts don't settle, or they dispute a number, or they
-  ask about a payment we haven't made, contract terms, change orders or anything legal. Write a
-  short reply that answers what the facts do support and says we'll check the rest and get back to
-  them. Put what to confirm in check.
+  our follow-ups keep going on their own. Leave reply and check empty.
+- answer: almost everything else. Solve their problem from the facts above. This includes:
+  what the amount covers and which invoices or payments make it up; an amount or date they think
+  is wrong (show how ours adds up from their payments, and if the facts support our number, say
+  so plainly and ask them to sign it as is); the through date; whether it needs a notary (it
+  does); where and how to send it back (reply to this email with a PDF or clear photo); what we
+  still need from them; the status of a waiver they sent; resending the waiver (set
+  attach_waiver); sending waivers to someone else from now on (set send_waivers_to and say we'll
+  send future waivers there).
+- check_first: only when a person here has to decide something the facts can't settle: a payment
+  we haven't made or when it will go out, a payment amount that isn't in the facts at all,
+  contract terms, change orders, retainage terms, a request to change the wording of our form, or
+  anything legal. Still answer every part the facts do settle, and say in one short clause what
+  we're confirming. Put what to confirm in check.
 
 Rules for the reply:
 - Use only the facts above. Quote numbers and dates exactly as they appear. Never make up an
@@ -79,8 +91,9 @@ Rules for the reply:
   facts allow, and say we'll send a corrected waiver if something is off. Don't concede an error
   the facts don't show.
 - Never promise a payment date, never say a payment is being held, and never give legal advice.
-- If they ask us to send waivers to someone else, say we'll update our records and send future
-  waivers there.
+- If they ask us to send waivers to someone else, say we'll send future waivers there.
+- With action answer, never say we'll check, look into it, review it, confirm it or get back to
+  them, and never say our team is checking. Give the answer.
 - Don't write out a list of invoices or payments yourself. When they ask which invoices or payments
   the amount includes, or they question the amount, write a sentence that introduces the list
   (for example "Here are the payments it includes:") and put [INVOICES] on its own line right
@@ -282,6 +295,8 @@ class Decision:
     summary: str
     reply: str
     check: str
+    attach_waiver: bool = False
+    send_waivers_to: str | None = None
 
 
 def decide(db: Session, w: Waiver, e: EmailMessage, words: str, client=None,
@@ -305,7 +320,7 @@ def decide(db: Session, w: Waiver, e: EmailMessage, words: str, client=None,
             max_tokens=2000,
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
-            output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA}},
+            output_config={"effort": "medium", "format": {"type": "json_schema", "schema": SCHEMA}},
             messages=[{"role": "user", "content": prompt}],
         )
         if resp.stop_reason == "refusal":
@@ -320,10 +335,17 @@ def decide(db: Session, w: Waiver, e: EmailMessage, words: str, client=None,
     reply = with_invoice_list(w, found.get("reply") or "")
     if action != "wait" and not reply:
         return None
-    return Decision(action, (found.get("summary") or "").strip()[:200], reply, (found.get("check") or "").strip()[:300])
+    to = (found.get("send_waivers_to") or "").strip().lower().strip("<>.,;")
+    to = to if EMAIL.fullmatch(to) and to in words.lower() else None  # only an address from their email
+    return Decision(action, (found.get("summary") or "").strip()[:200], reply, (found.get("check") or "").strip()[:300],
+                    bool(found.get("attach_waiver")), to)
 
 
-def draft(db: Session, e: EmailMessage, reply: str) -> EmailMessage:
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def draft(db: Session, e: EmailMessage, reply: str, w: Waiver | None = None, attach: bool = False,
+          send_waivers_to: str | None = None) -> EmailMessage:
     """Our reply in the sub's thread, waiting in Ready to send. Reply-all, but never to a supplier."""
     from app.mail import outbound
     mb = e.mailbox
@@ -334,6 +356,20 @@ def draft(db: Session, e: EmailMessage, reply: str) -> EmailMessage:
     suppliers = {s.lower() for s in db.scalars(select(Supplier.email).where(Supplier.email.is_not(None)))}
     out.to_addrs = [a for a in out.to_addrs or [] if a.lower() not in suppliers] or [e.from_addr]
     out.cc_addrs = [a for a in out.cc_addrs or [] if a.lower() not in suppliers]
+    if w is not None and attach:
+        from app.mail.reminders import still_owed
+        owed = [x for x in db.scalars(select(Waiver).where(Waiver.subcontract_id == w.subcontract_id,
+                                                          Waiver.supplier_id.is_(None)).order_by(Waiver.id))
+                if still_owed(db, x) and x.generated_pdf_path]
+        if not owed and w.generated_pdf_path and w.status not in (WaiverStatus.VOID,):
+            owed = [w]
+        outbound.attach_waiver_pdfs(db, out, owed)
+    if w is not None and send_waivers_to and send_waivers_to not in suppliers:
+        if send_waivers_to not in [a.lower() for a in out.to_addrs]:
+            out.to_addrs = list(out.to_addrs) + [send_waivers_to]
+        # Saved as where the sub's waivers go once a person sends this reply.
+        outbound.log_email(db, out, "system:answer", "waiver_email_on_send", address=send_waivers_to,
+                           vendor_id=w.subcontract.vendor_id)
     return out
 
 
@@ -355,5 +391,5 @@ def respond(db: Session, w: Waiver, e: EmailMessage, words: str, noted: bool = F
             waivers.log_event(db, w, "system:answer", "reply_not_signed",
                               note=d.summary or "They replied; nothing for us to answer.", email_id=e.id)
         return d
-    draft(db, e, d.reply)
+    draft(db, e, d.reply, w, attach=d.attach_waiver, send_waivers_to=d.send_waivers_to)
     return d

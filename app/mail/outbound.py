@@ -478,6 +478,14 @@ def send(db: Session, e: EmailMessage, actor: str) -> bool:
         raise ValueError(f"This email is {e.status}.")
     if not e.to_addrs:
         raise ValueError("Add at least one recipient.")
+    if e.kind == "follow_up":
+        from app.mail import reminders
+        fresh = reminders.refresh(db, e, actor)
+        if fresh is not e:
+            e.error = ("Everything this follow-up asked for has come in, so it wasn't sent." if fresh is None else
+                       "Something it asked for has come in, so it wasn't sent. An updated follow-up is waiting "
+                       "in Ready to send.")
+            return False
     mb = e.mailbox
     if mb is None or not mb.can_send:
         fallback = mailboxes.active_sender(db) if not e.provider_thread_id else None
@@ -562,6 +570,16 @@ def _after_send(db: Session, e: EmailMessage, actor: str) -> None:
         elif sc is not None:
             sc.supplier_list_reminders = (sc.supplier_list_reminders or 0) + 1
         return
+    if e.kind == "answer":
+        ev = db.scalar(select(EmailEvent).where(EmailEvent.email_id == e.id, EmailEvent.action == "waiver_email_on_send")
+                       .order_by(EmailEvent.id.desc()))
+        addr = (ev.details or {}).get("address") if ev else None
+        if addr and addr in [a.lower() for a in (e.to_addrs or []) + (e.cc_addrs or [])]:
+            from app.contacts.service import set_waiver_email
+            from app.db.models import Vendor
+            v = db.get(Vendor, ev.details.get("vendor_id"))
+            if v is not None:
+                set_waiver_email(db, v, addr, actor)
     w = e.waiver
     if not w:
         return
