@@ -143,20 +143,29 @@ def refresh_payable_reviews(db: Session) -> None:
 PARTIALS = (WaiverType.CONDITIONAL_PARTIAL, WaiverType.UNCONDITIONAL_PARTIAL)
 
 
-def paid_through(sc: Subcontract, p: Payable) -> Decimal:
-    """Everything paid to the sub on this job up to and including this payment (in paid-date
-    order). For a payment not made yet (a conditional partial), all payments so far plus this one."""
+def payments_through(sc: Subcontract, p: Payable) -> list[Payable]:
+    """The payments a partial waiver for this payment adds up: everything paid to the sub on this
+    job up to and including it (in paid-date order). For a payment not made yet (a conditional
+    partial), all payments so far, then this one."""
     def key(x: Payable):
         return (x.paid_date, order_key(x))
-    total = p.amount or Decimal(0)
+    out = []
     for x in sc.payables:
         if x.id == p.id or x.deleted_in_source or not x.paid_date:
             continue
         if (x.approval_status or "").strip().lower() == "rejected":
             continue
         if p.paid_date is None or key(x) <= key(p):
-            total += x.amount or Decimal(0)
-    return total
+            out.append(x)
+    out.sort(key=key)
+    if p.paid_date is None:
+        return out + [p]
+    return sorted(out + [p], key=key)
+
+
+def paid_through(sc: Subcontract, p: Payable) -> Decimal:
+    """Everything paid to the sub on this job up to and including this payment."""
+    return sum((x.amount or Decimal(0) for x in payments_through(sc, p)), Decimal(0))
 
 
 def amount_for(wtype: WaiverType, sc: Subcontract, p: Payable) -> Decimal | None:
@@ -565,6 +574,7 @@ def reject(db: Session, w: Waiver, actor: str, reason: str) -> None:
     if w.status != WaiverStatus.RECEIVED:
         raise ValueError("Only a received waiver can be rejected.")
     restore_requested_values(w)  # the correction asks for what we asked for
+    w.reminder_count = 0  # follow-ups start over from the send-back
     log_event(db, w, actor, "rejected", WaiverStatus.REJECTED.value, note=reason)
     audit(db, actor, "waiver.rejected", "waiver", w.id, reason=reason)
 
@@ -1147,6 +1157,24 @@ def apply_signed_values_all(db: Session) -> int:
             (WaiverStatus.RECEIVED.value, WaiverStatus.ACCEPTED.value)))).all():
         n += apply_signed_values(db, w)
     return n
+
+
+def settle_early_copy(db: Session, w: Waiver, actor: str = SYSTEM) -> None:
+    """A sub sent their signed waiver before we sent the request: the request email isn't needed,
+    and their other unsent partials that this one already covers are cancelled."""
+    from app.db.models import EmailMessage
+    log_event(db, w, actor, "note", note="Signed copy came in before we sent the request")
+    for e in db.scalars(select(EmailMessage).where(EmailMessage.waiver_id == w.id, EmailMessage.kind == "waiver_request",
+                                                   EmailMessage.status.in_(("draft", "queued", "failed")))):
+        e.status = "discarded"
+    if WaiverType(w.type).is_final:
+        return
+    for other in db.scalars(select(Waiver).where(
+            Waiver.subcontract_id == w.subcontract_id, Waiver.supplier_id.is_(None), Waiver.id != w.id,
+            Waiver.type.in_([t.value for t in PARTIALS]),
+            Waiver.status.in_((WaiverStatus.DRAFT.value, WaiverStatus.NEEDS_REVIEW.value)))).all():
+        if w.amount is not None and (other.amount or 0) <= w.amount:
+            void(db, other, actor, f"Covered by the signed copy on #{w.id}")
 
 
 def accept_by_hand(db: Session, w: Waiver, actor: str, filename: str, content: bytes) -> None:

@@ -290,15 +290,14 @@ def _ro(mail):
 
 
 @pytest.mark.parametrize("subject", ["Signed [LW-{id}]", "Lien waiver", "Palatine docs"])
-def test_ap_copies_reach_a_person(mail, subject):
+def test_ap_copies_are_filed(mail, subject):
     db = mail.db
     box = _ro(mail)
     w, e = send_request(mail)
     box.deliver(from_addr="ap@deltafire.com", subject=subject.format(id=w.id), to=["ap@buildoutpros.com"],
                 recipients_all=["ap@buildoutpros.com"], attachments=[InAttachment("scan0001.pdf", "application/pdf", PDF)])
     inbound.poll_all(db)
-    assert W(db, w).status == WaiverStatus.SENT  # read-only: a person files it
-    assert asked(db, "found_in_ap") is not None
+    assert W(db, w).status == WaiverStatus.RECEIVED  # filed on its own; a person still reviews it
 
 
 # ---------------------------------------------------------------- reminders
@@ -327,8 +326,8 @@ def test_reminder_for_a_waiver_sent_outside_the_app(mail):
     ww.sent_at = datetime(2026, 10, 1, tzinfo=timezone.utc)
     db.commit()
     assert reminders.run(db, date(2026, 10, 8))["reminder_1"] == 1
-    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "reminder_1"))
-    assert r.subject.startswith("Reminder: ") and r.to_addrs and r.attachments
+    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "follow_up"))
+    assert r.subject.endswith("– Lien Waivers") and r.to_addrs and r.attachments  # starts the sub's thread
 
 
 def test_reminder_includes_the_new_billing_contact(mail):
@@ -341,7 +340,7 @@ def test_reminder_includes_the_new_billing_contact(mail):
     ww.sent_at = datetime(2026, 10, 1, tzinfo=timezone.utc)
     db.commit()
     reminders.run(db, date(2026, 10, 8))
-    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "reminder_1"))
+    r = db.scalar(select(EmailMessage).where(EmailMessage.kind == "follow_up"))
     assert "newap@deltafire.com" in r.to_addrs
 
 

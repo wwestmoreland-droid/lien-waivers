@@ -39,7 +39,7 @@ def test_manual_partial_keeps_its_amount_and_leaves_totals_alone(mail):
     db.commit()
     assert w.status == WaiverStatus.DRAFT and w.amount == Decimal("17935.00") and w.generated_pdf_path
     e = request_for(db, w)
-    assert e is not None and "$17,935.00" in e.subject and "377841" in e.body_text and "$5,380.50" in e.body_text
+    assert e is not None and "$17,935.00" in e.body_text and "377841" in e.body_text and "$5,380.50" in e.body_text
     # A sync neither removes it nor changes its amount, and cost to complete is untouched.
     run_sync(db, mail.source, trigger="test")
     db.commit()

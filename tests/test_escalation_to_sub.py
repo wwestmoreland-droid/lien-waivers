@@ -42,7 +42,7 @@ def test_old_internal_escalation_drafts_are_replaced(mail):
     reminders.run(db, date(2026, 10, 14))
     db.expire_all()
     assert db.get(EmailMessage, old.id).status == "discarded"
-    new = db.scalars(select(EmailMessage).where(EmailMessage.kind == "escalation", EmailMessage.status == "draft")).all()
+    new = db.scalars(select(EmailMessage).where(EmailMessage.kind == "follow_up", EmailMessage.status == "draft")).all()
     assert len(new) == 1 and "ap@deltafire.com" in new[0].to_addrs
 
 

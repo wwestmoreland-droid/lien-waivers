@@ -29,7 +29,7 @@ VALUES = dict(first_name="Dana", project_name="Studio Co - Palatine, IL", amount
 
 def test_partial_renders_amounts_dates_token():
     r = render_text(file_text("partial"), dict(VALUES, payment_amount=Decimal("627.30")))
-    assert r.subject == "Lien waiver – Studio Co - Palatine, IL – $29,647.80 [LW-7]"
+    assert r.subject == "Studio Co - Palatine, IL – Lien Waivers"  # one thread per sub and job
     assert r.body.startswith("Hi Dana,\n")
     assert "on Oct 16, 2026 ($627.30)" in r.body  # this payment
     assert "for the $29,647.80 we've paid you on this job so far" in r.body  # the waiver: total paid

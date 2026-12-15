@@ -121,7 +121,6 @@ def same_as_sent_back(db: Session, w: Waiver, files: list[EmailAttachment]) -> b
 def handle(db: Session, w: Waiver, e: EmailMessage, sender_vendor_id: int | None, readonly: bool) -> None:
     """A reply tied to waiver w (by thread, tag or sender). File it, hold it, or ask about it."""
     from app.mail import unsigned
-    from app.mail.inbound import receive_waiver_copy
 
     name = w.subcontract.vendor.name
     files, unreadable, came_back = candidates(db, w, e)
@@ -147,12 +146,14 @@ def handle(db: Session, w: Waiver, e: EmailMessage, sender_vendor_id: int | None
         ask(db, "other_company", e, w, f"A file from {e.from_addr} came in on {name}'s waiver #{w.id}, but that address "
                                        "belongs to a different sub. Open it and file it where it belongs.")
         return
-    if readonly:
-        if files:
-            ask(db, "found_in_ap", e, w, f"A signed copy for {name}'s waiver #{w.id} came in to {e.found_in}. Open it "
-                                         "and click File as signed copy.")
-        return
+    if readonly and not files:
+        return  # words only, in a mailbox we just read (ap@): nothing to answer from here
 
+    if not files and (e.match_method or "").endswith("-guess"):
+        if words.strip():
+            ask(db, "unmatched_copy", e, None, f"{name} emailed about a waiver on a new email, and it isn't clear "
+                                               "which job it's for. Open it and link it to the right waiver.")
+        return
     if not files:
         if came_back:
             said = unsigned.reason_from_words(words)
@@ -179,20 +180,57 @@ def handle(db: Session, w: Waiver, e: EmailMessage, sender_vendor_id: int | None
     if same_as_sent_back(db, w, files):
         unsigned.note_reply(db, w, e, "They sent the same copy we sent back.")
         return
+    new = [a for a in files if not already_filed(db, w, a)]
+    if not new:
+        return  # copies we already have (the same email reached ap@ too, or they sent it again)
+    files = new
     held = unsigned.hold_reason(db, w, e, files, words)
     if held:
         unsigned.note_reply(db, w, e, held)
         return
-    if receive_waiver_copy(db, w, e, actor="system:mail", attachment=None, files=files):
-        if unsigned.NOT_SIGNED.search(words):
-            # Filed, but what they wrote suggests it may not be signed: say so next to it.
-            w.verification = dict(w.verification or {}) | {
-                "note": unsigned.reason_from_words(words) or "Their email suggests it may not be signed yet."}
-    # More than one usable file that isn't a supplier waiver: say so instead of dropping the rest.
-    extra = [a for a in files if a.id not in _filed_ids(db, w, e)]
-    if extra and not _supplier_tracked(db, w):
-        ask(db, "extra_files", e, w, f"{name}'s email had {len(files)} signed files; one was filed to waiver #{w.id}. "
-                                     f"Open it to file {', '.join(a.filename for a in extra[:3])}.")
+    from app.mail.inbound import file_each
+    sure = not (e.match_method or "").endswith("-guess")
+    done = file_each(db, w, e, "system:mail", files, sure=sure)
+    if w.id in done.filed and unsigned.NOT_SIGNED.search(words):
+        # Filed, but what they wrote suggests it may not be signed: say so next to it.
+        w.verification = dict(w.verification or {}) | {
+            "note": unsigned.reason_from_words(words) or "Their email suggests it may not be signed yet."}
+    if readonly and done.filed:
+        for wid in done.filed:
+            x = db.get(Waiver, wid)
+            from app.waivers import service as waivers
+            waivers.log_event(db, x, "system:mail", "note", note=f"Signed copy found in {e.found_in}")
+    extra = [a for a in files if a.id not in done.handled]
+    if extra:
+        if done.filed:
+            ws = ", ".join(f"#{i}" for i in done.filed)
+            ask(db, "extra_files", e, w, f"{name}'s email had {len(files)} signed files; filed to waiver {ws}. "
+                                         f"Open it to file {', '.join(a.filename for a in extra[:3])}.")
+        else:
+            ask(db, "unmatched_copy", e, w, f"{name} sent {', '.join(a.filename for a in extra[:3])}, but it isn't "
+                                            "clear which waiver it's for. Open it and link it to the right waiver.")
+
+
+def already_filed(db: Session, w: Waiver, a: EmailAttachment) -> bool:
+    """The exact file is already on file as one of this sub's signed copies."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import select
+
+    from app.db.models import Subcontract, WaiverEvent
+    data = filestore.read(db, a.path)
+    if not data:
+        return False
+    h = digest(data)
+    since = datetime.now(timezone.utc) - timedelta(days=365)
+    for ev in db.scalars(select(WaiverEvent).join(Waiver, WaiverEvent.waiver_id == Waiver.id)
+                         .join(Subcontract, Waiver.subcontract_id == Subcontract.id)
+                         .where(Subcontract.vendor_id == w.subcontract.vendor_id, WaiverEvent.action == "received",
+                                WaiverEvent.at >= since)):
+        path = (ev.details or {}).get("original")
+        if path and (old := filestore.read(db, path)) and len(old) == len(data) and digest(old) == h:
+            return True
+    return False
 
 
 def not_a_waiver(db: Session, w: Waiver, files: list[EmailAttachment]) -> bool:
@@ -224,30 +262,3 @@ def _respond(db: Session, w: Waiver, e: EmailMessage, words: str, sender_vendor_
                                      f"Check first: {d.check or 'confirm the facts in the reply'} "
                                      "A suggested reply is waiting in Ready to send.")
     return True
-
-
-def _filed_ids(db: Session, w: Waiver, e: EmailMessage) -> set[int]:
-    from sqlalchemy import select
-    ids = set()
-    v = w.verification or {}
-    if v.get("attachment_id"):
-        ids.add(v["attachment_id"])
-    for sw in db.scalars(select(Waiver).where(Waiver.payable_id == w.payable_id, Waiver.supplier_id.is_not(None))):
-        if (sw.verification or {}).get("attachment_id"):
-            ids.add(sw.verification["attachment_id"])
-    if not ids and w.signed_pdf_path:
-        from pathlib import Path
-
-        from app.waivers.service import original_file
-        filed = original_file(db, w) or w.signed_pdf_path
-        for a in e.attachments:
-            safe = "".join(ch for ch in a.filename or "" if ch.isalnum() or ch in "._- ")
-            if safe and (filed.endswith(safe) or Path(w.signed_pdf_path).stem.endswith(Path(safe).stem)):
-                ids.add(a.id)
-                break
-    return ids
-
-
-def _supplier_tracked(db: Session, w: Waiver) -> bool:
-    from app.suppliers import service as suppliers
-    return bool(suppliers.active(db, w.subcontract))
